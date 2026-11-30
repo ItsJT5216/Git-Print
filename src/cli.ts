@@ -491,17 +491,18 @@ function runSubcommand(args: string[]): void {
 
 /**
  * Check whether the given directory has unresolved merge conflict markers
- * in the working tree. Uses `git diff --name-only --diff-filter=U`.
+ * in the working tree. Uses `git diff --name-only --diff-filter=U -z`.
  * Returns the list of conflicting file paths, or an empty array if none.
  */
 function detectLocalConflicts(dir: string): string[] {
   try {
-    const out = execSync("git diff --name-only --diff-filter=U", {
+    const out = execSync("git diff --name-only --diff-filter=U -z", {
       cwd: dir,
-      encoding: "utf-8",
       stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
-    return out ? out.split("\n").filter(Boolean) : [];
+    });
+    const paths = out.toString("utf-8");
+    if (!Buffer.from(paths, "utf-8").equals(out)) throw new Error("Git returned a non-UTF-8 path");
+    return paths.split("\0").filter(Boolean);
   } catch {
     return [];
   }
