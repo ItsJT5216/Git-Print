@@ -4337,11 +4337,15 @@ function gitExecSafe(
   args: string[], cwd: string, timeout: number = GIT_LOCAL_TIMEOUT
 ): { ok: boolean; stdout: string; stderr: string } {
   try {
-    const stdout = execFileSync("git", args, {
-      cwd, encoding: "utf-8", timeout,
+    const output = execFileSync("git", args, {
+      cwd, timeout,
       stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
-    return { ok: true, stdout, stderr: "" };
+    });
+    const stdout = output.toString("utf-8");
+    if (args.includes("-z") && !Buffer.from(stdout, "utf-8").equals(output)) {
+      return { ok: false, stdout: "", stderr: "Git returned a non-UTF-8 path; refusing lossy filename decoding" };
+    }
+    return { ok: true, stdout: args.includes("-z") ? stdout : stdout.trim(), stderr: "" };
   } catch (e: any) {
     // Distinguish timeout from other failures
     if (e.killed || e.signal === "SIGTERM") {
@@ -4476,11 +4480,11 @@ interface UnmergedEntry {
 
 /** Read the unmerged stages for a path. Empty array = no conflict on that path. */
 function getUnmergedStages(workTree: string, path: string): UnmergedEntry[] {
-  const r = gitExecSafe(["ls-files", "-u", "--", path], workTree);
-  if (!r.ok || !r.stdout) return [];
-  // Format: "<mode> <oid> <stage>\t<path>"
+  const r = gitExecSafe(["--literal-pathspecs", "ls-files", "-u", "-z", "--", path], workTree);
+  if (!r.ok) throw new Error(`Cannot read unmerged stages for ${path}: ${r.stderr}`);
+  // Format: "<mode> <oid> <stage>\t<path>\0"
   const entries: UnmergedEntry[] = [];
-  for (const line of r.stdout.split("\n")) {
+  for (const line of r.stdout.split("\0").filter(Boolean)) {
     const m = line.match(/^(\d+)\s+([0-9a-f]+)\s+(\d+)\t/);
     if (m) {
       entries.push({ mode: m[1], oid: m[2], stage: parseInt(m[3], 10) });
@@ -4491,12 +4495,20 @@ function getUnmergedStages(workTree: string, path: string): UnmergedEntry[] {
 
 /** Read the stage-0 (resolved) entry for a path, if any. */
 function getStagedFingerprint(workTree: string, path: string): IndexFingerprint {
-  const r = gitExecSafe(["ls-files", "--stage", "--", path], workTree);
-  if (!r.ok || !r.stdout) return { kind: "deleted" };
-  // First line only — stage-0 entries are unique
-  const m = r.stdout.split("\n")[0].match(/^(\d+)\s+([0-9a-f]+)\s+0\t/);
-  if (!m) return { kind: "deleted" };
+  const r = gitExecSafe(["--literal-pathspecs", "ls-files", "--stage", "-z", "--", path], workTree);
+  if (!r.ok) throw new Error(`Cannot read staged entry for ${path}: ${r.stderr}`);
+  if (!r.stdout) return { kind: "deleted" };
+  // Stage-0 entries are unique; filenames may contain newlines and tabs.
+  const m = r.stdout.split("\0")[0].match(/^(\d+)\s+([0-9a-f]+)\s+0\t/);
+  if (!m) throw new Error(`No resolved stage-0 entry for ${path}`);
   return { kind: "blob", mode: m[1], oid: m[2] };
+}
+
+/** Read exact unmerged paths; a failed lookup is not an empty conflict set. */
+function getUnmergedPaths(workTree: string): string[] {
+  const r = gitExecSafe(["diff", "--name-only", "--diff-filter=U", "-z"], workTree);
+  if (!r.ok) throw new Error(`Cannot read conflicting paths: ${r.stderr}`);
+  return r.stdout.split("\0").filter(Boolean);
 }
 
 // ─── extractConflicts — trial merge in temp worktree ─────────────────────────
@@ -4772,21 +4784,25 @@ export function extractConflicts(
   const refs = fetchPrRefs(gitRoot, base, head, prSpec);
 
   // In-memory trial merge. exit 0 = clean, 1 = conflicts, >1 = merge error.
-  let status: number, stdout: string, stderr: string;
+  let status: number, output: Buffer, stderr: string;
   try {
-    stdout = execFileSync(
+    output = execFileSync(
       "git",
-      ["merge-tree", "--write-tree", "--name-only", refs.baseRef, refs.headRef],
+      ["merge-tree", "--write-tree", "--name-only", "-z", refs.baseRef, refs.headRef],
       {
-        cwd: gitRoot, encoding: "utf-8", timeout: GIT_LOCAL_TIMEOUT,
+        cwd: gitRoot, timeout: GIT_LOCAL_TIMEOUT,
         stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
       },
-    ).toString();
+    );
     status = 0; stderr = "";
   } catch (e: any) {
     status = typeof e.status === "number" ? e.status : -1;
-    stdout = e.stdout?.toString() ?? "";
+    output = e.stdout ?? Buffer.alloc(0);
     stderr = e.stderr?.toString() ?? "";
+  }
+  const stdout = output.toString("utf-8");
+  if (!Buffer.from(stdout, "utf-8").equals(output)) {
+    throw new Error("git merge-tree returned a non-UTF-8 path; refusing lossy filename decoding");
   }
 
   if (status === 0) return [];                 // clean merge
@@ -4794,19 +4810,16 @@ export function extractConflicts(
     throw new Error(`git merge-tree failed (exit ${status}): ${stderr || stdout.slice(0, 200)}`);
   }
 
-  // Output shape (non -z, --name-only):
-  //   <tree-oid>
-  //   <conflicted path>            (zero or more)
-  //   <blank line>
-  //   <informational messages...>  (ignored)
-  const lines = stdout.split("\n");
-  const tree = (lines[0] ?? "").trim();
+  // With -z, the tree OID and exact paths are NUL-delimited, followed by
+  // an empty record before informational messages.
+  const lines = stdout.split("\0");
+  const tree = lines[0] ?? "";
   if (!/^[0-9a-f]{7,64}$/.test(tree)) {
     throw new Error(`git merge-tree produced no tree OID: ${stderr || stdout.slice(0, 200)}`);
   }
   let blankIdx = lines.indexOf("", 1);
   if (blankIdx === -1) blankIdx = lines.length;
-  const conflictPaths = lines.slice(1, blankIdx).map(s => s.trim()).filter(Boolean);
+  const conflictPaths = lines.slice(1, blankIdx);
 
   // Wrap the merged tree in a throwaway 2-parent merge commit so we can ask git
   // for a real combined diff (ours = parent1, theirs = parent2) and read the
@@ -5105,16 +5118,17 @@ function buildCommitMessage(prNumber: number, resolved: { file: string; side: st
  * on failure. Mutates `plan` to fill in the index-state fingerprint per file.
  */
 function applyPlanInWorkTree(
-  workTree: string, plan: ResolvedFile[],
+  workTree: string, plan: ResolvedFile[], skipped: string[],
 ): string | null {
   for (const entry of plan) {
     const wantedStage = entry.side === "incoming" ? 2 : 3;
     const stages = getUnmergedStages(workTree, entry.path);
+    if (stages.length === 0) return `No unmerged stages for ${entry.path}; refusing to delete a non-conflicting path`;
     const hasWanted = stages.some(s => s.stage === wantedStage);
 
     if (!hasWanted) {
       // Selected side deleted the file (modify/delete conflict).
-      const rm = gitExecSafe(["rm", "-f", "--", entry.path], workTree);
+      const rm = gitExecSafe(["--literal-pathspecs", "rm", "-f", "--", entry.path], workTree);
       if (!rm.ok) {
         return `git rm failed for ${entry.path} (selected side deleted the file): ${rm.stderr}`;
       }
@@ -5126,13 +5140,13 @@ function applyPlanInWorkTree(
     // executable modes, binaries, and submodules, which `git checkout --ours`
     // does not.
     const co = gitExecSafe(
-      ["checkout-index", "-f", `--stage=${wantedStage}`, "--", entry.path],
+      ["--literal-pathspecs", "checkout-index", "-f", `--stage=${wantedStage}`, "--", entry.path],
       workTree,
     );
     if (!co.ok) {
       return `git checkout-index --stage=${wantedStage} failed for ${entry.path}: ${co.stderr}`;
     }
-    const add = gitExecSafe(["add", "--", entry.path], workTree);
+    const add = gitExecSafe(["--literal-pathspecs", "add", "--", entry.path], workTree);
     if (!add.ok) {
       return `git add failed for ${entry.path}: ${add.stderr}`;
     }
@@ -5141,11 +5155,10 @@ function applyPlanInWorkTree(
 
   // Verify by reading the unmerged index — files may legitimately contain
   // `<<<<<<<` literally (this codebase, for one), so byte-scanning is wrong.
-  for (const entry of plan) {
-    const remaining = getUnmergedStages(workTree, entry.path);
-    if (remaining.length > 0) {
-      return `Resolution did not clear unmerged stages for ${entry.path}. Possible nested conflict.`;
-    }
+  const remaining = getUnmergedPaths(workTree);
+  const expectedSkipped = new Set(skipped);
+  if (remaining.length !== expectedSkipped.size || remaining.some(path => !expectedSkipped.has(path))) {
+    return "Remaining unmerged paths differ from the expected skipped files";
   }
 
   return null;
@@ -5182,10 +5195,7 @@ export function validateInWorktree(
       };
     }
 
-    const conflictOutput = gitExecSafe(
-      ["diff", "--name-only", "--diff-filter=U"], worktreeDir,
-    );
-    const conflictFiles = (conflictOutput.stdout || "").split("\n").filter(Boolean);
+    const conflictFiles = getUnmergedPaths(worktreeDir);
 
     if (conflictFiles.length === 0) {
       return {
@@ -5222,16 +5232,15 @@ export function validateInWorktree(
       };
     }
 
-    const applyErr = applyPlanInWorkTree(worktreeDir, resolutionPlan);
+    const resolvedPaths = new Set(resolutionPlan.map(r => r.path));
+    const skipped = conflictFiles.filter(f => !resolvedPaths.has(f));
+    const applyErr = applyPlanInWorkTree(worktreeDir, resolutionPlan, skipped);
     if (applyErr) {
       return {
         status: "failed", conflictFiles, resolutionPlan, skipped: [],
         warnings, error: applyErr,
       };
     }
-
-    const resolvedPaths = new Set(resolutionPlan.map(r => r.path));
-    const skipped = conflictFiles.filter(f => !resolvedPaths.has(f));
 
     return { status: "validated", conflictFiles, resolutionPlan, skipped, warnings };
 
@@ -5310,7 +5319,8 @@ export function applyResolutions(
   }
 
   // Start (or resume) the merge in the user's working tree.
-  if (!mergeAlreadyInProgress(gitRoot)) {
+  const mergeWasInProgress = mergeAlreadyInProgress(gitRoot);
+  if (!mergeWasInProgress) {
     const mergeResult = gitExecSafe(
       ["merge", "--no-commit", "--no-ff", refs.baseSha], gitRoot,
     );
@@ -5322,11 +5332,37 @@ export function applyResolutions(
     }
   }
 
+  // Check the complete conflict set before changing an existing merge.
+  let initialStateError: string | null = null;
+  try {
+    const remaining = getUnmergedPaths(gitRoot);
+    const expected = new Set(validation.conflictFiles);
+    if (remaining.length !== expected.size || remaining.some(path => !expected.has(path))) {
+      initialStateError = "Unmerged paths differ from the validated resolution plan";
+    }
+  } catch (err: any) {
+    initialStateError = err.message || String(err);
+  }
+  if (initialStateError) {
+    if (!mergeWasInProgress) gitExecSafe(["merge", "--abort"], gitRoot);
+    return {
+      status: "aborted",
+      error: `✗ ${initialStateError}. ` + (mergeWasInProgress
+        ? "Existing merge was left unchanged."
+        : "Merge aborted — working tree restored."),
+    };
+  }
+
   // Replay each validated resolution in the user's working tree.
   const replayPlan: ResolvedFile[] = validation.resolutionPlan.map(r => ({
     path: r.path, side: r.side, fingerprint: { kind: "deleted" },
   }));
-  const applyErr = applyPlanInWorkTree(gitRoot, replayPlan);
+  let applyErr: string | null;
+  try {
+    applyErr = applyPlanInWorkTree(gitRoot, replayPlan, validation.skipped);
+  } catch (err: any) {
+    applyErr = err.message || String(err);
+  }
   if (applyErr) {
     gitExecSafe(["merge", "--abort"], gitRoot);
     return {
