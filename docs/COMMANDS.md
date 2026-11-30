@@ -236,8 +236,8 @@ the file is never modified.
 
 - **Remote auto-detected:** reads `git remote get-url origin` — supports HTTPS, SSH, and SCP-style URLs
 - **Rate limit aware:** automatically waits and retries when GitHub rate limit is near
-- **stdout = file paths, stderr = progress/errors** — composable in shell pipelines:
+- **stdout = file paths, stderr = progress/errors** — for interactive terminal viewing, use `less` with raw control-character modes disabled:
   ```bash
-  FILES=$(git-print 42) && cat $FILES
+  FILES=$(git-print 42) && less -+r -+R -- $FILES
   ```
 - **No runtime dependencies** — zero production npm packages; only Node.js built-ins and the GitHub API

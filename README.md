@@ -198,11 +198,13 @@ Checks in order:
 
 ### Shell Composability
 
-stdout outputs file paths. stderr outputs progress and errors. This makes Git-Print composable in pipelines:
+stdout outputs file paths. stderr outputs progress and errors. For interactive terminal viewing, use `less` with raw control-character modes disabled:
 
 ```sh
-FILES=$(git-print 42) && cat $FILES
+FILES=$(git-print 42) && less -+r -+R -- $FILES
 ```
+
+Use `:n` and `:p` to navigate between files, and `q` to quit. Avoid raw terminal output for reports containing untrusted PR content.
 
 ---
 
